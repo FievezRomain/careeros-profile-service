@@ -37,6 +37,7 @@ from careeros_profile.adapters.persistence.sqlalchemy import (
     SqlAlchemyEducationRepository,
     SqlAlchemyExperienceRepository,
     SqlAlchemyPersistenceProbe,
+    SqlAlchemyProfileExportReader,
     SqlAlchemyProfileFactRepository,
     SqlAlchemyProfileItemReader,
     SqlAlchemyProfileSnapshotRepository,
@@ -65,6 +66,11 @@ from careeros_profile.application.use_cases.operations import (
     GetHealth,
     GetReadiness,
     StartApplication,
+)
+from careeros_profile.application.use_cases.profile_export import (
+    ExportProfile,
+    ProfileExport,
+    ProfileExportReader,
 )
 from careeros_profile.application.use_cases.profile_items import (
     InvalidCursor,
@@ -236,6 +242,7 @@ def create_app(
     search_criteria_repository: SearchCriteriaRepository | None = None,
     clock: Clock | None = None,
     identifiers: IdentifierFactory | None = None,
+    profile_export_reader: ProfileExportReader | None = None,
 ) -> FastAPI:
     """Compose concrete adapters and inject ports into application use cases."""
     validated_settings = settings or Settings()
@@ -251,6 +258,7 @@ def create_app(
         or profile_fact_repository is None
         or profile_snapshot_repository is None
         or search_criteria_repository is None
+        or profile_export_reader is None
     ):
         engine = create_profile_engine(database_url)
     probe = persistence_probe or SqlAlchemyPersistenceProbe(cast(Engine, engine))
@@ -274,6 +282,9 @@ def create_app(
     match_events = MatchRelevantEvents(event_clock, event_identifiers)
     profile_items = ManageProfileItems(reader, experiences, educations, skills, facts, match_events)
     profile_snapshots = ManageProfileSnapshots(snapshots)
+    export_profile = ExportProfile(
+        profile_export_reader or SqlAlchemyProfileExportReader(cast(Engine, engine))
+    )
     search_criteria = ManageSearchCriteria(
         search_repository, match_events, event_clock, event_identifiers
     )
@@ -403,18 +414,44 @@ def create_app(
         return HealthResponse.model_validate(result)
 
     Account = Annotated[AccountContext, Depends(require_account_context)]
+    problem_content = {
+        "application/problem+json": {"schema": Problem.model_json_schema(mode="serialization")}
+    }
     profile_api = APIRouter(
         responses={
             503: {
                 "description": "The data store is temporarily unavailable.",
-                "content": {
-                    "application/problem+json": {
-                        "schema": Problem.model_json_schema(mode="serialization")
-                    }
-                },
+                "content": problem_content,
             },
         },
     )
+
+    @profile_api.get(
+        "/v1/profile/export",
+        response_model=ProfileExport,
+        response_model_exclude_none=True,
+        tags=["Profile export"],
+        responses={
+            200: {
+                "headers": {
+                    "Cache-Control": {"schema": {"type": "string", "const": "no-store"}},
+                    "Content-Disposition": {"schema": {"type": "string"}},
+                }
+            },
+            401: {
+                "description": "A valid bearer token is required.",
+                "content": problem_content,
+                "headers": {"WWW-Authenticate": {"schema": {"type": "string"}}},
+            },
+            403: {"description": "The profile read scope is required.", "content": problem_content},
+        },
+    )
+    def download_profile(account: Account, response: Response) -> ProfileExport:
+        owner = _require_scope(account, "profile:read")
+        exported = export_profile.execute(owner)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Content-Disposition"] = 'attachment; filename="careeros-profile.json"'
+        return exported
 
     @profile_api.get(
         "/v1/profile/items",

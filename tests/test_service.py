@@ -1,14 +1,15 @@
 import json
 import logging
+import os
 from pathlib import Path
 from traceback import format_exception
 from unittest.mock import Mock
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from pydantic import ValidationError
-from sqlalchemy import create_engine, inspect, text
+from pydantic import SecretStr, ValidationError
+from sqlalchemy import create_engine, inspect, make_url, text
 from sqlalchemy.exc import OperationalError
 
 from careeros_profile.adapters.http import CORRELATION_HEADER, Settings, create_app
@@ -210,6 +211,7 @@ def test_openapi_documents_operational_and_versioned_profile_endpoints() -> None
     assert set(document["paths"]) == {
         "/health",
         "/ready",
+        "/v1/profile/export",
         "/v1/profile/items",
         "/v1/profile/items/{itemId}",
         "/v1/profile/items/{itemId}/confirmation",
@@ -219,6 +221,11 @@ def test_openapi_documents_operational_and_versioned_profile_endpoints() -> None
         "/v1/profile/search-criteria/{action}",
         "/v1/profile/search-criteria/versions/{versionId}",
     }
+    export = document["paths"]["/v1/profile/export"]["get"]["responses"]
+    assert export["200"]["content"]["application/json"]["schema"]
+    assert export["200"]["headers"]["Cache-Control"]["schema"]["const"] == "no-store"
+    for status in ("401", "403", "503"):
+        assert "application/problem+json" in export[status]["content"]
     confirmation = document["paths"]["/v1/profile/items/{itemId}/confirmation"]["put"]
     create_snapshot = document["paths"]["/v1/profile/snapshots"]["post"]
     assert confirmation["responses"]["200"]["content"]["application/json"]["schema"]
@@ -229,6 +236,35 @@ def test_openapi_documents_operational_and_versioned_profile_endpoints() -> None
         if parameter["name"] == "Idempotency-Key"
     )
     assert idempotency_header["required"] is True
+
+
+def test_profile_export_reads_committed_records_on_postgresql() -> None:
+    database_url = os.environ.get("TEST_PROFILE_DATABASE_URL")
+    if database_url is None:
+        pytest.skip("dedicated PostgreSQL test database unavailable")
+    if make_url(database_url).database != "careeros_profile_test":
+        pytest.fail("the export test requires a dedicated careeros_profile_test database")
+
+    settings = SETTINGS.model_copy(update={"database_url": SecretStr(database_url)})
+    verifier = Mock()
+    verifier.verify.return_value = AccountContext(
+        account_id=uuid4(), tenant_id=uuid4(), scopes=("profile:read", "profile:write")
+    )
+    headers = {"Authorization": "Bearer synthetic", "Idempotency-Key": str(uuid4())}
+    with TestClient(create_app(settings, token_verifier=verifier)) as api:
+        item = api.post(
+            "/v1/profile/items", json={"kind": "skill", "name": "Synthetic skill"}, headers=headers
+        )
+        snapshot = api.post("/v1/profile/snapshots", headers=headers)
+        export = api.get("/v1/profile/export", headers=headers)
+
+    assert item.status_code == snapshot.status_code == 201
+    assert export.status_code == 200
+    assert export.json() == {
+        "items": [item.json()],
+        "snapshots": [snapshot.json()],
+        "searchCriteriaVersions": [],
+    }
 
 
 def test_migrations_apply_and_roll_back_all_adapter_owned_tables(tmp_path: Path) -> None:

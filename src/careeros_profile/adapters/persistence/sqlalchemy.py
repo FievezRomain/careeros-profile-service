@@ -26,6 +26,10 @@ from careeros_profile.application.ports.profile import (
     ProfileOwner,
     SnapshotCreationResult,
 )
+from careeros_profile.application.use_cases.profile_export import (
+    ExportedSearchCriteria,
+    ProfileExport,
+)
 from careeros_profile.application.use_cases.search import (
     MatchRelevantChangeEvent,
     SearchCriteriaSnapshot,
@@ -411,6 +415,38 @@ def _profile_item(row: ExperienceRow | EducationRow | SkillRow) -> ProfileItem:
     if isinstance(row, EducationRow):
         return _education(row)
     return _skill(row)
+
+
+class SqlAlchemyProfileExportReader:
+    def __init__(self, engine: Engine) -> None:
+        self._engine = engine
+
+    def read(self, owner: ProfileOwner) -> ProfileExport:
+        with self._engine.connect() as connection:
+            if connection.dialect.name == "postgresql":
+                connection.execution_options(isolation_level="REPEATABLE READ")
+            elif connection.dialect.name == "sqlite":
+                # SQLite's default driver transaction mode skips BEGIN for SELECT.
+                connection.exec_driver_sql("BEGIN")
+            with Session(connection) as session:
+                snapshots = session.scalars(
+                    _owned_snapshots(owner).order_by(
+                        ProfileSnapshotRow.created_at, ProfileSnapshotRow.snapshot_id
+                    )
+                )
+                criteria = session.scalars(
+                    _owned_search_criteria(owner).order_by(SearchCriteriaRow.version)
+                )
+                return ProfileExport(
+                    items=tuple(_all_items(session, owner)),
+                    snapshots=tuple(_snapshot(row) for row in snapshots),
+                    search_criteria_versions=tuple(
+                        ExportedSearchCriteria.model_validate(
+                            _search_criteria(row), from_attributes=True
+                        )
+                        for row in criteria
+                    ),
+                )
 
 
 class SqlAlchemyProfileItemReader:
