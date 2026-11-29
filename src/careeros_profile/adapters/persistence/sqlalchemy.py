@@ -5,17 +5,20 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     Boolean,
     Date,
     DateTime,
     Engine,
     ForeignKey,
+    Index,
     Integer,
     Select,
     String,
     UniqueConstraint,
     select,
     text,
+    update,
 )
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
@@ -26,6 +29,7 @@ from careeros_profile.application.ports.profile import (
     ProfileOwner,
     SnapshotCreationResult,
 )
+from careeros_profile.application.use_cases.match_event_feed import PositionedMatchEvent
 from careeros_profile.application.use_cases.profile_export import (
     ExportedSearchCriteria,
     ProfileExport,
@@ -55,6 +59,9 @@ class ProfileRow(Base):
     profile_id: Mapped[str] = mapped_column(String(36), primary_key=True)
     tenant_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
     owner_account_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    match_event_position: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default=text("0")
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP")
     )
@@ -186,12 +193,16 @@ class ProfileOutboxEventRow(Base):
     """Durable minimum-data integration event pending relay."""
 
     __tablename__ = "profile_outbox_events"
-    __table_args__ = (UniqueConstraint("profile_id", "idempotency_key"),)
+    __table_args__ = (
+        UniqueConstraint("profile_id", "idempotency_key"),
+        Index("ux_profile_outbox_events_profile_position", "profile_id", "position", unique=True),
+    )
 
     event_id: Mapped[str] = mapped_column(String(36), primary_key=True)
     profile_id: Mapped[str] = mapped_column(
         ForeignKey("profiles.profile_id", ondelete="CASCADE"), nullable=False, index=True
     )
+    position: Mapped[int] = mapped_column(BigInteger, nullable=False)
     event_type: Mapped[str] = mapped_column(String(100), nullable=False)
     idempotency_key: Mapped[str] = mapped_column(String(200), nullable=False)
     correlation_id: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -199,16 +210,52 @@ class ProfileOutboxEventRow(Base):
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
-def _outbox_event_row(profile_id: str, event: MatchRelevantChangeEvent) -> ProfileOutboxEventRow:
-    return ProfileOutboxEventRow(
-        event_id=str(event.event_id),
-        profile_id=profile_id,
-        event_type=event.event_type,
-        idempotency_key=event.idempotency_key,
-        correlation_id=event.correlation_id,
-        payload=event.model_dump(mode="json", by_alias=True, exclude_none=True),
-        occurred_at=event.occurred_at,
+def _append_match_event(session: Session, profile_id: str, event: MatchRelevantChangeEvent) -> None:
+    # The owner row serializes position allocation until the transaction commits.
+    position = session.execute(
+        update(ProfileRow)
+        .where(ProfileRow.profile_id == profile_id)
+        .values(match_event_position=ProfileRow.match_event_position + 1)
+        .returning(ProfileRow.match_event_position)
+    ).scalar_one()
+    session.add(
+        ProfileOutboxEventRow(
+            event_id=str(event.event_id),
+            profile_id=profile_id,
+            position=position,
+            event_type=event.event_type,
+            idempotency_key=event.idempotency_key,
+            correlation_id=event.correlation_id,
+            payload=event.model_dump(mode="json", by_alias=True, exclude_none=True),
+            occurred_at=event.occurred_at,
+        )
     )
+
+
+class SqlAlchemyMatchEventReader:
+    def __init__(self, engine: Engine) -> None:
+        self._sessions = sessionmaker(engine)
+
+    def read(self, owner: ProfileOwner, after: int, limit: int) -> tuple[PositionedMatchEvent, ...]:
+        statement = (
+            select(ProfileOutboxEventRow)
+            .join(ProfileRow, ProfileOutboxEventRow.profile_id == ProfileRow.profile_id)
+            .where(
+                ProfileRow.tenant_id == str(owner.tenant_id),
+                ProfileRow.owner_account_id == str(owner.account_id),
+                ProfileOutboxEventRow.position > after,
+            )
+            .order_by(ProfileOutboxEventRow.position)
+            .limit(limit)
+        )
+        with self._sessions() as session:
+            return tuple(
+                PositionedMatchEvent(
+                    position=row.position,
+                    event=MatchRelevantChangeEvent.model_validate(row.payload),
+                )
+                for row in session.scalars(statement)
+            )
 
 
 def _owned_experiences(owner: ProfileOwner) -> Select[ExperienceRow]:
@@ -533,7 +580,7 @@ class SqlAlchemyExperienceRepository:
             )
             session.add(row)
             if event is not None:
-                session.add(_outbox_event_row(profile_id, event))
+                _append_match_event(session, profile_id, event)
         return _experience(row)
 
     def replace(
@@ -558,7 +605,7 @@ class SqlAlchemyExperienceRepository:
             _mark_user_correction(row, item_id, now)
             row.updated_at = now
             if event is not None:
-                session.add(_outbox_event_row(row.profile_id, event))
+                _append_match_event(session, row.profile_id, event)
         return _experience(row)
 
     def delete(
@@ -575,7 +622,7 @@ class SqlAlchemyExperienceRepository:
             if row is None:
                 return False
             if event is not None:
-                session.add(_outbox_event_row(row.profile_id, event))
+                _append_match_event(session, row.profile_id, event)
             session.delete(row)
             return True
 
@@ -605,7 +652,7 @@ class SqlAlchemyEducationRepository:
             )
             session.add(row)
             if event is not None:
-                session.add(_outbox_event_row(row.profile_id, event))
+                _append_match_event(session, row.profile_id, event)
         return _education(row)
 
     def replace(
@@ -630,7 +677,7 @@ class SqlAlchemyEducationRepository:
             _mark_user_correction(row, item_id, now)
             row.updated_at = now
             if event is not None:
-                session.add(_outbox_event_row(row.profile_id, event))
+                _append_match_event(session, row.profile_id, event)
         return _education(row)
 
     def delete(
@@ -647,7 +694,7 @@ class SqlAlchemyEducationRepository:
             if row is None:
                 return False
             if event is not None:
-                session.add(_outbox_event_row(row.profile_id, event))
+                _append_match_event(session, row.profile_id, event)
             session.delete(row)
             return True
 
@@ -677,7 +724,7 @@ class SqlAlchemySkillRepository:
             )
             session.add(row)
             if event is not None:
-                session.add(_outbox_event_row(row.profile_id, event))
+                _append_match_event(session, row.profile_id, event)
         return _skill(row)
 
     def replace(
@@ -700,7 +747,7 @@ class SqlAlchemySkillRepository:
             _mark_user_correction(row, item_id, now)
             row.updated_at = now
             if event is not None:
-                session.add(_outbox_event_row(row.profile_id, event))
+                _append_match_event(session, row.profile_id, event)
         return _skill(row)
 
     def delete(
@@ -715,7 +762,7 @@ class SqlAlchemySkillRepository:
             if row is None:
                 return False
             if event is not None:
-                session.add(_outbox_event_row(row.profile_id, event))
+                _append_match_event(session, row.profile_id, event)
             session.delete(row)
             return True
 
@@ -741,7 +788,7 @@ class SqlAlchemyProfileFactRepository:
                 row.validation_status = "userConfirmed"
                 row.updated_at = datetime.now(UTC)
             if event is not None:
-                session.add(_outbox_event_row(row.profile_id, event))
+                _append_match_event(session, row.profile_id, event)
         return _profile_item(row)
 
 
@@ -904,7 +951,7 @@ class SqlAlchemySearchCriteriaRepository:
             )
             session.add(row)
             session.flush()
-            session.add(_outbox_event_row(profile_id, event))
+            _append_match_event(session, profile_id, event)
         return SearchCriteriaWriteResult(outcome="created", snapshot=effective)
 
     def _idempotent_result(
