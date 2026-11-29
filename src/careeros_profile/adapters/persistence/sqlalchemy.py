@@ -921,4 +921,4 @@ class SqlAlchemyPersistenceProbe:
 
 def create_profile_engine(database_url: str) -> Engine:
     """Create the engine for this adapter's configured database implementation."""
-    return create_engine(database_url, pool_pre_ping=True)
+    return create_engine(database_url, pool_pre_ping=True, hide_parameters=True)
