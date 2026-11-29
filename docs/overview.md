@@ -29,6 +29,7 @@ OIDC verification is an inbound adapter behind the application-owned `TokenVerif
 
 ## V1 profile API
 
+- `GET /v1/profile/export` downloads a private JSON copy of the caller’s current facts, retained snapshots and search criteria history. It uses the verified tenant and account, requires `profile:read` and sets `Cache-Control: no-store`. The export includes only data owned by Profile.
 - `GET /v1/profile/items` lists owned experiences, education items and skills with bounded cross-kind cursor pagination and an optional kind filter.
 - `POST /v1/profile/items` creates a validated experience, education item or skill.
 - `GET`, `PUT` and `DELETE /v1/profile/items/{itemId}` operate only inside the authenticated ownership scope.
