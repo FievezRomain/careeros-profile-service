@@ -36,6 +36,7 @@ from careeros_profile.adapters.persistence.engine import create_profile_engine
 from careeros_profile.adapters.persistence.sqlalchemy import (
     SqlAlchemyEducationRepository,
     SqlAlchemyExperienceRepository,
+    SqlAlchemyMatchEventReader,
     SqlAlchemyPersistenceProbe,
     SqlAlchemyProfileExportReader,
     SqlAlchemyProfileFactRepository,
@@ -61,6 +62,11 @@ from careeros_profile.application.ports.profile import (
     ProfileSnapshotRepository,
     SearchCriteriaRepository,
     SkillRepository,
+)
+from careeros_profile.application.use_cases.match_event_feed import (
+    MatchEventPage,
+    MatchEventReader,
+    ReadMatchEvents,
 )
 from careeros_profile.application.use_cases.operations import (
     GetHealth,
@@ -243,6 +249,7 @@ def create_app(
     clock: Clock | None = None,
     identifiers: IdentifierFactory | None = None,
     profile_export_reader: ProfileExportReader | None = None,
+    match_event_reader: MatchEventReader | None = None,
 ) -> FastAPI:
     """Compose concrete adapters and inject ports into application use cases."""
     validated_settings = settings or Settings()
@@ -259,6 +266,7 @@ def create_app(
         or profile_snapshot_repository is None
         or search_criteria_repository is None
         or profile_export_reader is None
+        or match_event_reader is None
     ):
         engine = create_profile_engine(database_url)
     probe = persistence_probe or SqlAlchemyPersistenceProbe(cast(Engine, engine))
@@ -282,6 +290,9 @@ def create_app(
     match_events = MatchRelevantEvents(event_clock, event_identifiers)
     profile_items = ManageProfileItems(reader, experiences, educations, skills, facts, match_events)
     profile_snapshots = ManageProfileSnapshots(snapshots)
+    read_match_events = ReadMatchEvents(
+        match_event_reader or SqlAlchemyMatchEventReader(cast(Engine, engine))
+    )
     export_profile = ExportProfile(
         profile_export_reader or SqlAlchemyProfileExportReader(cast(Engine, engine))
     )
@@ -425,6 +436,30 @@ def create_app(
             },
         },
     )
+
+    @profile_api.get(
+        "/v1/internal/profile/match-events",
+        response_model=MatchEventPage,
+        tags=["Profile matching events"],
+        responses={
+            200: {
+                "headers": {"Cache-Control": {"schema": {"type": "string", "const": "no-store"}}}
+            },
+            401: {"description": "A valid bearer token is required.", "content": problem_content},
+            403: {"description": "The match event scope is required.", "content": problem_content},
+            422: {"description": "Invalid feed cursor or page size.", "content": problem_content},
+        },
+    )
+    def match_event_feed(
+        account: Account,
+        response: Response,
+        after: Annotated[int, Query(ge=0, le=2**63 - 1)] = 0,
+        limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    ) -> MatchEventPage:
+        owner = _require_scope(account, "profile:match-events:read")
+        result = read_match_events.execute(owner, after, limit)
+        response.headers["Cache-Control"] = "no-store"
+        return result
 
     @profile_api.get(
         "/v1/profile/export",

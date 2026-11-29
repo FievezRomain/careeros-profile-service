@@ -1,19 +1,22 @@
 import json
 import logging
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from traceback import format_exception
 from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
+from alembic import command
+from alembic.config import Config
 from fastapi.testclient import TestClient
 from pydantic import SecretStr, ValidationError
 from sqlalchemy import create_engine, inspect, make_url, text
 from sqlalchemy.exc import OperationalError
 
 from careeros_profile.adapters.http import CORRELATION_HEADER, Settings, create_app
-from careeros_profile.adapters.migrations.runner import AlembicMigrationRunner
+from careeros_profile.adapters.migrations.runner import MIGRATIONS_ROOT, AlembicMigrationRunner
 from careeros_profile.adapters.persistence.engine import create_profile_engine
 from careeros_profile.adapters.persistence.sqlalchemy import SqlAlchemyPersistenceProbe
 from careeros_profile.application.ports.authentication import AccountContext
@@ -211,6 +214,7 @@ def test_openapi_documents_operational_and_versioned_profile_endpoints() -> None
     assert set(document["paths"]) == {
         "/health",
         "/ready",
+        "/v1/internal/profile/match-events",
         "/v1/profile/export",
         "/v1/profile/items",
         "/v1/profile/items/{itemId}",
@@ -221,6 +225,9 @@ def test_openapi_documents_operational_and_versioned_profile_endpoints() -> None
         "/v1/profile/search-criteria/{action}",
         "/v1/profile/search-criteria/versions/{versionId}",
     }
+    feed = document["paths"]["/v1/internal/profile/match-events"]["get"]["responses"]
+    assert feed["200"]["headers"]["Cache-Control"]["schema"]["const"] == "no-store"
+    assert feed["200"]["content"]["application/json"]["schema"]
     export = document["paths"]["/v1/profile/export"]["get"]["responses"]
     assert export["200"]["content"]["application/json"]["schema"]
     assert export["200"]["headers"]["Cache-Control"]["schema"]["const"] == "no-store"
@@ -238,14 +245,20 @@ def test_openapi_documents_operational_and_versioned_profile_endpoints() -> None
     assert idempotency_header["required"] is True
 
 
-def test_profile_export_reads_committed_records_on_postgresql() -> None:
+@pytest.fixture
+def postgres_profile_settings() -> Settings:
     database_url = os.environ.get("TEST_PROFILE_DATABASE_URL")
     if database_url is None:
         pytest.skip("dedicated PostgreSQL test database unavailable")
     if make_url(database_url).database != "careeros_profile_test":
-        pytest.fail("the export test requires a dedicated careeros_profile_test database")
+        pytest.fail("the integration test requires a dedicated careeros_profile_test database")
+    return SETTINGS.model_copy(update={"database_url": SecretStr(database_url)})
 
-    settings = SETTINGS.model_copy(update={"database_url": SecretStr(database_url)})
+
+def test_profile_export_reads_committed_records_on_postgresql(
+    postgres_profile_settings: Settings,
+) -> None:
+    settings = postgres_profile_settings
     verifier = Mock()
     verifier.verify.return_value = AccountContext(
         account_id=uuid4(), tenant_id=uuid4(), scopes=("profile:read", "profile:write")
@@ -265,6 +278,104 @@ def test_profile_export_reads_committed_records_on_postgresql() -> None:
         "snapshots": [snapshot.json()],
         "searchCriteriaVersions": [],
     }
+
+
+def test_match_feed_continues_after_upgrading_legacy_events(tmp_path: Path) -> None:
+    database_url = f"sqlite+pysqlite:///{tmp_path / 'legacy.db'}"
+    configuration = Config()
+    configuration.set_main_option("script_location", str(MIGRATIONS_ROOT))
+    configuration.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
+    command.upgrade(configuration, "20261124_0006")
+
+    account, tenant, profile = uuid4(), uuid4(), uuid4()
+    occurred_at = "2026-11-25T10:00:00+00:00"
+    legacy_ids = (UUID(int=1), UUID(int=2))
+    engine = create_profile_engine(database_url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO profiles (profile_id, tenant_id, owner_account_id) "
+                    "VALUES (:profile, :tenant, :account)"
+                ),
+                {"profile": str(profile), "tenant": str(tenant), "account": str(account)},
+            )
+            for event_id in reversed(legacy_ids):
+                event = {
+                    "eventId": str(event_id),
+                    "occurredAt": occurred_at,
+                    "correlationId": "legacy-test",
+                    "idempotencyKey": str(event_id),
+                    "tenantId": str(tenant),
+                    "accountId": str(account),
+                    "changedFields": ["skills"],
+                }
+                connection.execute(
+                    text(
+                        "INSERT INTO profile_outbox_events "
+                        "(event_id, profile_id, event_type, idempotency_key, correlation_id, "
+                        "payload, occurred_at) VALUES (:id, :profile, "
+                        "'profile.match-relevant-change.v1', :id, 'legacy-test', :payload, :at)"
+                    ),
+                    {
+                        "id": str(event_id),
+                        "profile": str(profile),
+                        "payload": json.dumps(event),
+                        "at": occurred_at,
+                    },
+                )
+    finally:
+        engine.dispose()
+
+    settings = SETTINGS.model_copy(update={"database_url": SecretStr(database_url)})
+    verifier = Mock()
+    verifier.verify.return_value = AccountContext(
+        account_id=account, tenant_id=tenant, scopes=("profile:write", "profile:match-events:read")
+    )
+    headers = {"Authorization": "Bearer synthetic"}
+    with TestClient(create_app(settings, token_verifier=verifier)) as api:
+        result = api.get("/v1/internal/profile/match-events", headers=headers)
+        assert result.status_code == 200
+        assert [
+            (item["position"], item["event"]["eventId"]) for item in result.json()["items"]
+        ] == [
+            (1, str(legacy_ids[0])),
+            (2, str(legacy_ids[1])),
+        ]
+        new_fact = api.post(
+            "/v1/profile/items", json={"kind": "skill", "name": "Synthetic skill"}, headers=headers
+        )
+        assert new_fact.status_code == 201
+        resumed = api.get("/v1/internal/profile/match-events?after=2", headers=headers)
+
+    assert resumed.status_code == 200
+    assert [item["position"] for item in resumed.json()["items"]] == [3]
+
+
+def test_match_feed_orders_concurrent_postgresql_changes(
+    postgres_profile_settings: Settings,
+) -> None:
+    verifier = Mock()
+    verifier.verify.return_value = AccountContext(
+        account_id=uuid4(), tenant_id=uuid4(), scopes=("profile:write", "profile:match-events:read")
+    )
+    headers = {"Authorization": "Bearer synthetic"}
+    with TestClient(create_app(postgres_profile_settings, token_verifier=verifier)) as api:
+
+        def add_skill(name: str) -> int:
+            return api.post(
+                "/v1/profile/items", json={"kind": "skill", "name": name}, headers=headers
+            ).status_code
+
+        assert add_skill("Initial synthetic skill") == 201
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            assert list(workers.map(add_skill, ("Synthetic A", "Synthetic B"))) == [201, 201]
+        feed = api.get("/v1/internal/profile/match-events", headers=headers)
+
+    assert feed.status_code == 200
+    items = feed.json()["items"]
+    assert [item["position"] for item in items] == [1, 2, 3]
+    assert len({item["event"]["eventId"] for item in items}) == 3
 
 
 def test_migrations_apply_and_roll_back_all_adapter_owned_tables(tmp_path: Path) -> None:

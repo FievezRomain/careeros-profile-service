@@ -45,6 +45,21 @@ OIDC verification is an inbound adapter behind the application-owned `TokenVerif
 - Authentication, authorization, validation and concealed ownership failures use stable problem responses without token or payload details.
 - Optional skill levels are exposed only with the derived level source `selfDeclared`; callers cannot claim certification or server-recorded correction provenance.
 
+## Match event feed
+
+`GET /v1/internal/profile/match-events` requires the owner-bound
+`profile:match-events:read` scope. It reads committed events in position order
+for the authenticated account and tenant. Store the last successfully handled
+position and pass it as `after` on the next read. Replaying a position returns
+the same retained events. Read up to 100 events per page, with a default of 50.
+The feed uses `Cache-Control: no-store` and contains the existing minimum event
+payload.
+
+Positions are allocated in the same transaction as the profile change so that
+a concurrent write cannot appear behind a saved cursor. The migration assigns
+positions to retained events before appending new ones. Stop older Profile
+writers before applying this migration, then start the new revision.
+
 ## Non-goals
 
 This service does not absorb responsibilities owned by another CareerOS service. Cross-service workflows are coordinated through explicit contracts rather than shared databases.
