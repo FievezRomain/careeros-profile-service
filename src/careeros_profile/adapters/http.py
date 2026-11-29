@@ -32,6 +32,7 @@ from starlette.middleware.base import RequestResponseEndpoint
 
 from careeros_profile.adapters.auth import JwtTokenVerifier, SigningKeyResolver
 from careeros_profile.adapters.migrations.runner import AlembicMigrationRunner
+from careeros_profile.adapters.persistence.engine import create_profile_engine
 from careeros_profile.adapters.persistence.sqlalchemy import (
     SqlAlchemyEducationRepository,
     SqlAlchemyExperienceRepository,
@@ -41,7 +42,6 @@ from careeros_profile.adapters.persistence.sqlalchemy import (
     SqlAlchemyProfileSnapshotRepository,
     SqlAlchemySearchCriteriaRepository,
     SqlAlchemySkillRepository,
-    create_profile_engine,
 )
 from careeros_profile.application.ports.authentication import (
     AccountContext,

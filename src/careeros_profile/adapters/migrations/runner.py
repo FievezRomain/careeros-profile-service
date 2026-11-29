@@ -8,8 +8,8 @@ from alembic import command
 from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from sqlalchemy import create_engine
 
+from careeros_profile.adapters.persistence.engine import create_profile_engine
 from careeros_profile.application.ports.persistence import MigrationState
 
 MIGRATIONS_ROOT = Path(__file__).parent
@@ -29,7 +29,7 @@ class AlembicMigrationRunner:
     def state(self) -> MigrationState:
         configuration = self._configuration()
         expected = tuple(sorted(ScriptDirectory.from_config(configuration).get_heads()))
-        engine = create_engine(self._database_url, hide_parameters=True)
+        engine = create_profile_engine(self._database_url)
         try:
             with engine.connect() as connection:
                 current = tuple(sorted(MigrationContext.configure(connection).get_current_heads()))
