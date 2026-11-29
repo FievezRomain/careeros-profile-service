@@ -29,7 +29,7 @@ class AlembicMigrationRunner:
     def state(self) -> MigrationState:
         configuration = self._configuration()
         expected = tuple(sorted(ScriptDirectory.from_config(configuration).get_heads()))
-        engine = create_engine(self._database_url)
+        engine = create_engine(self._database_url, hide_parameters=True)
         try:
             with engine.connect() as connection:
                 current = tuple(sorted(MigrationContext.configure(connection).get_current_heads()))

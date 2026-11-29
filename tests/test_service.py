@@ -1,11 +1,15 @@
 import json
 import logging
 from pathlib import Path
+from traceback import format_exception
+from unittest.mock import Mock
+from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from sqlalchemy import create_engine, inspect
+from sqlalchemy.exc import OperationalError
 
 from careeros_profile.adapters.http import CORRELATION_HEADER, Settings, create_app
 from careeros_profile.adapters.migrations.runner import AlembicMigrationRunner
@@ -13,6 +17,7 @@ from careeros_profile.adapters.persistence.sqlalchemy import (
     SqlAlchemyPersistenceProbe,
     create_profile_engine,
 )
+from careeros_profile.application.ports.authentication import AccountContext
 from careeros_profile.application.ports.persistence import (
     MigrationState,
     PersistenceHealth,
@@ -90,9 +95,62 @@ def test_startup_injects_runner_and_rejects_incomplete_schema() -> None:
         pass
 
 
+def test_profile_read_redacts_persistence_failure(caplog: pytest.LogCaptureFixture) -> None:
+    markers = ("synthetic-statement", "synthetic-parameter", "synthetic-driver-detail")
+    failure = OperationalError(markers[0], {"value": markers[1]}, RuntimeError(markers[2]))
+    reader = Mock()
+    reader.list.side_effect = failure
+    verifier = Mock()
+    verifier.verify.return_value = AccountContext(
+        account_id=UUID(int=1), tenant_id=UUID(int=2), scopes=("profile:read",)
+    )
+    app = create_app(
+        SETTINGS, StubProbe(True), StubMigrationRunner(), verifier, profile_item_reader=reader
+    )
+    correlation_id = "profile-persistence-1"
+    with TestClient(app) as api:
+        response = api.get(
+            "/v1/profile/items",
+            headers={CORRELATION_HEADER: correlation_id, "Authorization": "Bearer synthetic"},
+        )
+        schema = api.get("/openapi.json").json()
+
+    response_docs = schema["paths"]["/v1/profile/items"]["get"]["responses"]["503"]
+    assert "application/problem+json" in response_docs["content"]
+    assert (
+        "correlationId"
+        in response_docs["content"]["application/problem+json"]["schema"]["properties"]
+    )
+
+    assert response.status_code == 503
+    assert response.headers["content-type"] == "application/problem+json"
+    assert response.headers["x-correlation-id"] == correlation_id
+    assert response.json()["correlationId"] == correlation_id
+    assert response.json()["code"] == "PERSISTENCE_UNAVAILABLE"
+    assert "persistence_failure" in caplog.text
+    assert correlation_id in caplog.text
+    for marker in markers:
+        assert marker not in response.text
+        assert marker not in caplog.text
+
+
+def test_startup_redacts_persistence_failure() -> None:
+    migrations = Mock()
+    migrations.ensure_latest.side_effect = OperationalError(
+        "synthetic-statement", {"value": "synthetic-parameter"}, RuntimeError("synthetic-driver")
+    )
+    with (
+        pytest.raises(RuntimeError, match="Persistence startup failed") as raised,
+        client(migrations=migrations),
+    ):
+        pytest.fail("startup accepted a persistence failure")
+    assert "synthetic-" not in "".join(format_exception(raised.value))
+
+
 def test_persistence_probe_checks_an_isolated_database(tmp_path: Path) -> None:
     engine = create_profile_engine(f"sqlite+pysqlite:///{tmp_path / 'probe.db'}")
     try:
+        assert engine.hide_parameters
         assert SqlAlchemyPersistenceProbe(engine).check().available
     finally:
         engine.dispose()

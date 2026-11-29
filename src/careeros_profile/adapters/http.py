@@ -9,6 +9,7 @@ from typing import Annotated, Literal, cast
 from uuid import UUID, uuid4
 
 from fastapi import (
+    APIRouter,
     Depends,
     FastAPI,
     Header,
@@ -26,6 +27,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import Engine
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.middleware.base import RequestResponseEndpoint
 
 from careeros_profile.adapters.auth import JwtTokenVerifier, SigningKeyResolver
@@ -278,10 +280,14 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        start_application.execute()
-        yield
-        if engine is not None:
-            engine.dispose()
+        try:
+            start_application.execute()
+            yield
+        except SQLAlchemyError:
+            raise RuntimeError("Persistence startup failed.") from None
+        finally:
+            if engine is not None:
+                engine.dispose()
 
     application = FastAPI(
         title="CareerOS Profile Service",
@@ -337,6 +343,26 @@ def create_app(
             headers=headers,
         )
 
+    @application.exception_handler(SQLAlchemyError)
+    async def persistence_failure(request: Request, _: SQLAlchemyError) -> JSONResponse:
+        LOGGER.warning(
+            json.dumps(
+                {
+                    "event": "persistence_failure",
+                    "correlation_id": request.state.correlation_id,
+                }
+            )
+        )
+        return await http_exception_handler(
+            request,
+            _http_error(
+                503,
+                "PERSISTENCE_UNAVAILABLE",
+                "Persistence unavailable",
+                "The data store is temporarily unavailable.",
+            ),
+        )
+
     @application.exception_handler(RequestValidationError)
     async def validation_exception_handler(
         request: Request, error: RequestValidationError
@@ -377,8 +403,20 @@ def create_app(
         return HealthResponse.model_validate(result)
 
     Account = Annotated[AccountContext, Depends(require_account_context)]
+    profile_api = APIRouter(
+        responses={
+            503: {
+                "description": "The data store is temporarily unavailable.",
+                "content": {
+                    "application/problem+json": {
+                        "schema": Problem.model_json_schema(mode="serialization")
+                    }
+                },
+            },
+        },
+    )
 
-    @application.get(
+    @profile_api.get(
         "/v1/profile/items",
         response_model=ProfileItemPageResponse,
         response_model_exclude_none=True,
@@ -402,7 +440,7 @@ def create_app(
             page=PageMetadata(next_cursor=result.next_cursor),
         )
 
-    @application.post(
+    @profile_api.post(
         "/v1/profile/items",
         response_model=ProfileItem,
         response_model_exclude_none=True,
@@ -428,7 +466,7 @@ def create_app(
         response.headers["Location"] = f"/v1/profile/items/{item.item_id}"
         return item
 
-    @application.get(
+    @profile_api.get(
         "/v1/profile/items/{itemId}",
         response_model=ProfileItem,
         response_model_exclude_none=True,
@@ -441,7 +479,7 @@ def create_app(
         except ProfileItemNotFound:
             raise _http_error(404, "NOT_FOUND", "Not found", "Profile item not found.") from None
 
-    @application.put(
+    @profile_api.put(
         "/v1/profile/items/{itemId}",
         response_model=ProfileItem,
         response_model_exclude_none=True,
@@ -468,7 +506,7 @@ def create_app(
         except ProfileItemNotFound:
             raise _http_error(404, "NOT_FOUND", "Not found", "Profile item not found.") from None
 
-    @application.delete(
+    @profile_api.delete(
         "/v1/profile/items/{itemId}",
         status_code=204,
         tags=["Profile items"],
@@ -485,7 +523,7 @@ def create_app(
             raise _http_error(404, "NOT_FOUND", "Not found", "Profile item not found.") from None
         return Response(status_code=204)
 
-    @application.put(
+    @profile_api.put(
         "/v1/profile/items/{itemId}/confirmation",
         response_model=ProfileItem,
         response_model_exclude_none=True,
@@ -504,7 +542,7 @@ def create_app(
         except ProfileItemNotFound:
             raise _http_error(404, "NOT_FOUND", "Not found", "Profile item not found.") from None
 
-    @application.post(
+    @profile_api.post(
         "/v1/profile/snapshots",
         response_model=ProfileSnapshot,
         response_model_exclude_none=True,
@@ -538,7 +576,7 @@ def create_app(
         response.headers["Location"] = f"/v1/profile/snapshots/{snapshot.snapshot_id}"
         return snapshot
 
-    @application.get(
+    @profile_api.get(
         "/v1/profile/snapshots/{snapshotId}",
         response_model=ProfileSnapshot,
         response_model_exclude_none=True,
@@ -555,7 +593,7 @@ def create_app(
                 404, "NOT_FOUND", "Not found", "Profile snapshot not found."
             ) from None
 
-    @application.put(
+    @profile_api.put(
         "/v1/profile/search-criteria",
         response_model=SearchCriteriaSnapshot,
         tags=["Active search"],
@@ -590,7 +628,7 @@ def create_app(
                 "The idempotency key was already used for another request.",
             ) from None
 
-    @application.post(
+    @profile_api.post(
         "/v1/profile/search-criteria/{action}",
         response_model=SearchCriteriaSnapshot,
         tags=["Active search"],
@@ -627,7 +665,7 @@ def create_app(
                 "The idempotency key was already used for another request.",
             ) from None
 
-    @application.get(
+    @profile_api.get(
         "/v1/profile/search-criteria",
         response_model=SearchCriteriaSnapshot,
         tags=["Active search"],
@@ -639,7 +677,7 @@ def create_app(
         except SearchCriteriaNotFound:
             raise _http_error(404, "NOT_FOUND", "Not found", "Search criteria not found.") from None
 
-    @application.get(
+    @profile_api.get(
         "/v1/profile/search-criteria/versions/{versionId}",
         response_model=SearchCriteriaSnapshot,
         tags=["Active search"],
@@ -654,4 +692,5 @@ def create_app(
         except SearchCriteriaNotFound:
             raise _http_error(404, "NOT_FOUND", "Not found", "Search criteria not found.") from None
 
+    application.include_router(profile_api)
     return application
