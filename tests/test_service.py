@@ -8,15 +8,13 @@ from uuid import UUID
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
-from sqlalchemy import create_engine, inspect
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.exc import OperationalError
 
 from careeros_profile.adapters.http import CORRELATION_HEADER, Settings, create_app
 from careeros_profile.adapters.migrations.runner import AlembicMigrationRunner
-from careeros_profile.adapters.persistence.sqlalchemy import (
-    SqlAlchemyPersistenceProbe,
-    create_profile_engine,
-)
+from careeros_profile.adapters.persistence.engine import create_profile_engine
+from careeros_profile.adapters.persistence.sqlalchemy import SqlAlchemyPersistenceProbe
 from careeros_profile.application.ports.authentication import AccountContext
 from careeros_profile.application.ports.persistence import (
     MigrationState,
@@ -152,6 +150,24 @@ def test_persistence_probe_checks_an_isolated_database(tmp_path: Path) -> None:
     try:
         assert engine.hide_parameters
         assert SqlAlchemyPersistenceProbe(engine).check().available
+    finally:
+        engine.dispose()
+
+
+def test_engine_omits_bind_values_from_sql_logs(caplog: pytest.LogCaptureFixture) -> None:
+    marker = "synthetic-private-value"
+    engine = create_profile_engine("sqlite+pysqlite:///:memory:")
+    try:
+        with (
+            caplog.at_level(logging.INFO, logger="sqlalchemy.engine"),
+            engine.connect() as connection,
+        ):
+            assert (
+                connection.execute(text("SELECT :value"), {"value": marker}).scalar_one() == marker
+            )
+
+        assert "SELECT ?" in caplog.text
+        assert marker not in caplog.text
     finally:
         engine.dispose()
 

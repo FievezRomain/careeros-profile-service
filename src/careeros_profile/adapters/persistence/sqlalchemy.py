@@ -14,7 +14,6 @@ from sqlalchemy import (
     Select,
     String,
     UniqueConstraint,
-    create_engine,
     select,
     text,
 )
@@ -917,8 +916,3 @@ class SqlAlchemyPersistenceProbe:
         except SQLAlchemyError:
             return PersistenceHealth(available=False)
         return PersistenceHealth(available=True)
-
-
-def create_profile_engine(database_url: str) -> Engine:
-    """Create the engine for this adapter's configured database implementation."""
-    return create_engine(database_url, pool_pre_ping=True, hide_parameters=True)
