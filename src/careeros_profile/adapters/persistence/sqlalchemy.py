@@ -208,6 +208,7 @@ class ProfileOutboxEventRow(Base):
     correlation_id: Mapped[str] = mapped_column(String(128), nullable=False)
     payload: Mapped[dict[str, object]] = mapped_column(JSON, nullable=False)
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 def _append_match_event(session: Session, profile_id: str, event: MatchRelevantChangeEvent) -> None:
