@@ -60,6 +60,22 @@ a concurrent write cannot appear behind a saved cursor. The migration assigns
 positions to retained events before appending new ones. Stop older Profile
 writers before applying this migration, then start the new revision.
 
+## RabbitMQ publisher
+
+Start the publisher from the same Profile image with
+`python -m careeros_profile.adapters.match_event_worker`. Run the Profile API
+and apply its migrations first. The publisher uses the Profile-owned
+`DATABASE_URL`, an environment-provided `PROFILE_RABBITMQ_URL` and the
+`PROFILE_RABBITMQ_EXCHANGE` exchange, which defaults to `careeros.profile`.
+Infrastructure must bind the consumer queues before starting the publisher.
+
+The persistent JSON message is the existing feed event. Its AMQP routing key
+is `profile.match-relevant-change.v1`, its message and correlation IDs come
+from the event, and `careeros-position` is the account's feed position.
+The publisher records delivery only after RabbitMQ confirms a routed message.
+An interrupted attempt can retransmit the same event, so consumers deduplicate
+by event ID. Confirmed rows remain available through the owner-bound feed.
+
 ## Non-goals
 
 This service does not absorb responsibilities owned by another CareerOS service. Cross-service workflows are coordinated through explicit contracts rather than shared databases.
