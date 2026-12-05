@@ -352,6 +352,65 @@ def test_match_feed_continues_after_upgrading_legacy_events(tmp_path: Path) -> N
     assert [item["position"] for item in resumed.json()["items"]] == [3]
 
 
+def test_match_evidence_is_immutable_and_requires_a_tenant_scoped_worker(tmp_path: Path) -> None:
+    settings = SETTINGS.model_copy(
+        update={
+            "database_url": SecretStr(f"sqlite+pysqlite:///{tmp_path / 'evidence.db'}"),
+            "matching_worker_client_id": "matching-fixture",
+        }
+    )
+    owner = AccountContext(
+        account_id=uuid4(), tenant_id=uuid4(), scopes=("profile:write", "profile:match-events:read")
+    )
+    worker = AccountContext(
+        account_id=uuid4(),
+        tenant_id=owner.tenant_id,
+        client_id="matching-fixture",
+        scopes=("profile:match-evidence:read",),
+    )
+    verifier = Mock()
+    verifier.verify.side_effect = {
+        "owner": owner,
+        "matching": worker,
+        "other-tenant": worker.model_copy(update={"tenant_id": uuid4()}),
+        "other-client": worker.model_copy(update={"client_id": "browser"}),
+    }.__getitem__
+    profile_headers = {"Authorization": "Bearer owner"}
+    feed_path = "/v1/internal/profile/match-events"
+    with TestClient(create_app(settings, token_verifier=verifier)) as api:
+        fact = api.post(
+            "/v1/profile/items",
+            json={"kind": "skill", "name": "Synthetic original"},
+            headers=profile_headers,
+        )
+        assert fact.status_code == 201
+        skill_id = fact.json()["itemId"]
+        feed = api.get(feed_path, headers=profile_headers).json()
+        event_id = feed["items"][0]["event"]["eventId"]
+        changed = api.put(
+            f"/v1/profile/items/{skill_id}",
+            json={"kind": "skill", "name": "Synthetic newer"},
+            headers=profile_headers,
+        )
+        assert changed.status_code == 200
+        path = f"{feed_path}/{event_id}/evidence"
+        assert api.get(path).status_code == 401
+        for token, status in (("owner", 403), ("other-client", 403), ("other-tenant", 404)):
+            denied = api.get(path, headers={"Authorization": f"Bearer {token}"})
+            assert denied.status_code == status
+        result = api.get(path, headers={"Authorization": "Bearer matching"})
+    assert result.status_code == 200
+    assert result.headers["Cache-Control"] == "no-store"
+    assert result.json()["position"] == 1
+    assert result.json()["event"]["accountId"] == str(owner.account_id)
+    assert result.json()["snapshot"] == {
+        "criteria": None,
+        "facts": [
+            {"kind": "skill", "itemId": skill_id, "name": "Synthetic original", "level": None}
+        ],
+    }
+
+
 def test_match_feed_orders_concurrent_postgresql_changes(
     postgres_profile_settings: Settings,
 ) -> None:

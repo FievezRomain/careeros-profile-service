@@ -29,7 +29,13 @@ from careeros_profile.application.ports.profile import (
     ProfileOwner,
     SnapshotCreationResult,
 )
-from careeros_profile.application.use_cases.match_event_feed import PositionedMatchEvent
+from careeros_profile.application.use_cases.match_event_feed import (
+    MatchEventEvidence,
+    MatchEvidenceSnapshot,
+    MatchExperience,
+    MatchSkill,
+    PositionedMatchEvent,
+)
 from careeros_profile.application.use_cases.profile_export import (
     ExportedSearchCriteria,
     ProfileExport,
@@ -38,6 +44,7 @@ from careeros_profile.application.use_cases.search import (
     MatchRelevantChangeEvent,
     SearchCriteriaSnapshot,
     SearchCriteriaWriteResult,
+    requests_rematch,
 )
 from careeros_profile.domain.education import Education, EducationDraft
 from careeros_profile.domain.experience import Experience, ExperienceDraft
@@ -209,6 +216,48 @@ class ProfileOutboxEventRow(Base):
     payload: Mapped[dict[str, object]] = mapped_column(JSON, nullable=False)
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    evidence: Mapped[dict[str, object] | None] = mapped_column(JSON(none_as_null=True))
+
+
+def _match_evidence_snapshot(session: Session, profile_id: str) -> MatchEvidenceSnapshot:
+    current = session.scalar(
+        select(SearchCriteriaRow)
+        .where(SearchCriteriaRow.profile_id == profile_id)
+        .order_by(SearchCriteriaRow.version.desc())
+        .limit(1)
+    )
+    skills = session.scalars(
+        select(SkillRow)
+        .where(SkillRow.profile_id == profile_id, SkillRow.validation_status == "userConfirmed")
+        .order_by(SkillRow.item_id)
+    )
+    experiences = session.scalars(
+        select(ExperienceRow)
+        .where(
+            ExperienceRow.profile_id == profile_id,
+            ExperienceRow.validation_status == "userConfirmed",
+        )
+        .order_by(ExperienceRow.item_id)
+    )
+    return MatchEvidenceSnapshot(
+        criteria=_search_criteria(current) if current is not None else None,
+        facts=(
+            *(
+                MatchSkill(item_id=UUID(row.item_id), name=row.name, level=_skill(row).level)
+                for row in skills
+            ),
+            *(
+                MatchExperience(
+                    item_id=UUID(row.item_id),
+                    title=row.title,
+                    start_date=row.start_date,
+                    end_date=row.end_date,
+                    current=row.current,
+                )
+                for row in experiences
+            ),
+        ),
+    )
 
 
 def _append_match_event(session: Session, profile_id: str, event: MatchRelevantChangeEvent) -> None:
@@ -219,6 +268,11 @@ def _append_match_event(session: Session, profile_id: str, event: MatchRelevantC
         .values(match_event_position=ProfileRow.match_event_position + 1)
         .returning(ProfileRow.match_event_position)
     ).scalar_one()
+    snapshot = (
+        _match_evidence_snapshot(session, profile_id)
+        if requests_rematch(event.changed_fields)
+        else None
+    )
     session.add(
         ProfileOutboxEventRow(
             event_id=str(event.event_id),
@@ -229,6 +283,7 @@ def _append_match_event(session: Session, profile_id: str, event: MatchRelevantC
             correlation_id=event.correlation_id,
             payload=event.model_dump(mode="json", by_alias=True, exclude_none=True),
             occurred_at=event.occurred_at,
+            evidence=snapshot.model_dump(mode="json") if snapshot is not None else None,
         )
     )
 
@@ -236,6 +291,34 @@ def _append_match_event(session: Session, profile_id: str, event: MatchRelevantC
 class SqlAlchemyMatchEventReader:
     def __init__(self, engine: Engine) -> None:
         self._sessions = sessionmaker(engine)
+
+    def read_evidence(self, tenant_id: UUID, event_id: UUID) -> MatchEventEvidence | None:
+        with self._sessions() as session:
+            result = session.execute(
+                select(ProfileOutboxEventRow, ProfileRow.owner_account_id)
+                .join(ProfileRow, ProfileRow.profile_id == ProfileOutboxEventRow.profile_id)
+                .where(
+                    ProfileRow.tenant_id == str(tenant_id),
+                    ProfileOutboxEventRow.event_id == str(event_id),
+                )
+            ).one_or_none()
+            if result is None:
+                return None
+            row, account_id = result
+            if row.evidence is None:
+                return None
+            event = MatchRelevantChangeEvent.model_validate(row.payload)
+            if (event.event_id, event.tenant_id, str(event.account_id)) != (
+                event_id,
+                tenant_id,
+                account_id,
+            ):
+                return None
+            return MatchEventEvidence(
+                position=row.position,
+                event=event,
+                snapshot=MatchEvidenceSnapshot.model_validate(row.evidence),
+            )
 
     def read(self, owner: ProfileOwner, after: int, limit: int) -> tuple[PositionedMatchEvent, ...]:
         statement = (

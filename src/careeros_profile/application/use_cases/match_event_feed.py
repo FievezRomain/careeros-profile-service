@@ -1,12 +1,20 @@
 """Read and publish committed profile matching events."""
 
 from contextlib import AbstractContextManager
-from typing import Protocol
+from datetime import date
+from typing import Annotated, Literal, Protocol
+from uuid import UUID
 
 from pydantic import Field
 
+from careeros_profile.application.ports.authentication import AccountContext
 from careeros_profile.application.ports.profile import ProfileOwner
-from careeros_profile.application.use_cases.search import MatchRelevantChangeEvent, SearchModel
+from careeros_profile.application.use_cases.search import (
+    MatchRelevantChangeEvent,
+    SearchCriteriaSnapshot,
+    SearchModel,
+)
+from careeros_profile.domain.skill import SkillLevel
 
 
 class PositionedMatchEvent(SearchModel):
@@ -17,6 +25,53 @@ class PositionedMatchEvent(SearchModel):
 class MatchEventPage(SearchModel):
     items: tuple[PositionedMatchEvent, ...]
     next_after: int | None
+
+
+class MatchSkill(SearchModel):
+    kind: Literal["skill"] = "skill"
+    item_id: UUID
+    name: str = Field(min_length=1, max_length=120)
+    level: SkillLevel | None
+
+
+class MatchExperience(SearchModel):
+    kind: Literal["experience"] = "experience"
+    item_id: UUID
+    title: str = Field(min_length=1, max_length=200)
+    start_date: date
+    end_date: date | None
+    current: bool
+
+
+class MatchEvidenceSnapshot(SearchModel):
+    criteria: SearchCriteriaSnapshot | None
+    facts: tuple[Annotated[MatchSkill | MatchExperience, Field(discriminator="kind")], ...]
+
+
+class MatchEventEvidence(PositionedMatchEvent):
+    snapshot: MatchEvidenceSnapshot
+
+
+class MatchEvidenceDenied(Exception):
+    pass
+
+
+class MatchEvidenceReader(Protocol):
+    def read_evidence(self, tenant_id: UUID, event_id: UUID) -> MatchEventEvidence | None: ...
+
+
+class ReadMatchEvidence:
+    def __init__(self, reader: MatchEvidenceReader, client_id: str) -> None:
+        self._reader = reader
+        self._client_id = client_id
+
+    def execute(self, account: AccountContext, event_id: UUID) -> MatchEventEvidence | None:
+        if (
+            account.client_id != self._client_id
+            or "profile:match-evidence:read" not in account.scopes
+        ):
+            raise MatchEvidenceDenied
+        return self._reader.read_evidence(account.tenant_id, event_id)
 
 
 class MatchEventReader(Protocol):
