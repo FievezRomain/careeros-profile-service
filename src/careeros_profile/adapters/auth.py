@@ -56,6 +56,7 @@ class JwtTokenVerifier:
                     "tenant_id": claims.get("tenant_id"),
                     "roles": roles,
                     "scopes": scopes,
+                    "client_id": claims.get("azp"),
                 }
             )
         except PyJWTError, ValidationError, TypeError:

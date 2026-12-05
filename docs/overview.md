@@ -4,6 +4,14 @@
 
 Professional profiles, verified experience, skills, preferences and consented personal settings.
 
+Profile captures the confirmed skills, experience dates and titles, and search
+criteria visible to each new match-relevant event in the same transaction. The
+broker and owner event feed retain the existing minimal event. Matching can read
+the immutable evidence through `GET /v1/internal/profile/match-events/{event_id}/evidence`
+when `MATCHING_WORKER_CLIENT_ID` is set and its signed token has the configured
+`azp`, the event tenant, and `profile:match-evidence:read`. Legacy events with
+no captured evidence and cross-tenant lookups both return 404.
+
 ## Data ownership
 
 The canonical professional profile and provenance of user-supplied facts.

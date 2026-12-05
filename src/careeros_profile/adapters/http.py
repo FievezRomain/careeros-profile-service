@@ -64,9 +64,13 @@ from careeros_profile.application.ports.profile import (
     SkillRepository,
 )
 from careeros_profile.application.use_cases.match_event_feed import (
+    MatchEventEvidence,
     MatchEventPage,
     MatchEventReader,
+    MatchEvidenceDenied,
+    MatchEvidenceReader,
     ReadMatchEvents,
+    ReadMatchEvidence,
 )
 from careeros_profile.application.use_cases.operations import (
     GetHealth,
@@ -130,6 +134,7 @@ class Settings(BaseSettings):
     oidc_issuer: AnyHttpUrl
     oidc_audience: str = Field(min_length=1)
     oidc_jwks_url: AnyHttpUrl
+    matching_worker_client_id: str | None = Field(default=None, min_length=1)
 
 
 class HealthResponse(BaseModel):
@@ -250,6 +255,7 @@ def create_app(
     identifiers: IdentifierFactory | None = None,
     profile_export_reader: ProfileExportReader | None = None,
     match_event_reader: MatchEventReader | None = None,
+    match_evidence_reader: MatchEvidenceReader | None = None,
 ) -> FastAPI:
     """Compose concrete adapters and inject ports into application use cases."""
     validated_settings = settings or Settings()
@@ -267,6 +273,10 @@ def create_app(
         or search_criteria_repository is None
         or profile_export_reader is None
         or match_event_reader is None
+        or (
+            validated_settings.matching_worker_client_id is not None
+            and match_evidence_reader is None
+        )
     ):
         engine = create_profile_engine(database_url)
     probe = persistence_probe or SqlAlchemyPersistenceProbe(cast(Engine, engine))
@@ -460,6 +470,39 @@ def create_app(
         result = read_match_events.execute(owner, after, limit)
         response.headers["Cache-Control"] = "no-store"
         return result
+
+    if validated_settings.matching_worker_client_id is not None:
+        read_match_evidence = ReadMatchEvidence(
+            match_evidence_reader or SqlAlchemyMatchEventReader(cast(Engine, engine)),
+            validated_settings.matching_worker_client_id,
+        )
+
+        @profile_api.get(
+            "/v1/internal/profile/match-events/{event_id}/evidence",
+            response_model=MatchEventEvidence,
+            tags=["Profile matching events"],
+            responses={
+                401: {
+                    "description": "A valid bearer token is required.",
+                    "content": problem_content,
+                },
+                403: {"description": "Matching worker scope required.", "content": problem_content},
+                404: {"description": "Event evidence unavailable.", "content": problem_content},
+            },
+        )
+        def match_evidence(
+            event_id: UUID, account: Account, response: Response
+        ) -> MatchEventEvidence:
+            try:
+                result = read_match_evidence.execute(account, event_id)
+            except MatchEvidenceDenied:
+                raise _http_error(
+                    403, "FORBIDDEN", "Forbidden", "Matching worker scope required."
+                ) from None
+            if result is None:
+                raise _http_error(404, "NOT_FOUND", "Not found", "Event evidence unavailable.")
+            response.headers["Cache-Control"] = "no-store"
+            return result
 
     @profile_api.get(
         "/v1/profile/export",
