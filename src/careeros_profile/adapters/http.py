@@ -24,12 +24,13 @@ from fastapi import (
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, SecretStr
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.middleware.base import RequestResponseEndpoint
 
+from careeros_profile.adapters.ai_gateway import AiGatewayDirectionInterpreter
 from careeros_profile.adapters.auth import JwtTokenVerifier, SigningKeyResolver
 from careeros_profile.adapters.migrations.runner import AlembicMigrationRunner
 from careeros_profile.adapters.persistence.engine import create_profile_engine
@@ -44,6 +45,13 @@ from careeros_profile.adapters.persistence.sqlalchemy import (
     SqlAlchemyProfileSnapshotRepository,
     SqlAlchemySearchCriteriaRepository,
     SqlAlchemySkillRepository,
+)
+from careeros_profile.application.career_direction import (
+    DirectionInterpreter,
+    DirectionNote,
+    DirectionSuggestions,
+    DirectionUnavailable,
+    SuggestCareerDirection,
 )
 from careeros_profile.application.ports.authentication import (
     AccountContext,
@@ -87,10 +95,10 @@ from careeros_profile.application.use_cases.profile_items import (
 from careeros_profile.application.use_cases.search import (
     ManageSearchCriteria,
     MatchRelevantEvents,
+    OwnedSearchCriteriaSnapshot,
     SearchCriteriaDraft,
     SearchCriteriaIdempotencyConflict,
     SearchCriteriaNotFound,
-    SearchCriteriaSnapshot,
 )
 from careeros_profile.application.use_cases.snapshots import (
     IdempotencyKeyConflict,
@@ -122,7 +130,9 @@ class UuidIdentifiers:
 class Settings(BaseSettings):
     """Validated startup configuration with redacted database credentials."""
 
-    model_config = SettingsConfigDict(env_file=".env", extra="forbid", frozen=True)
+    model_config = SettingsConfigDict(
+        env_file=".env", extra="forbid", frozen=True, hide_input_in_errors=True
+    )
 
     app_env: Literal["development", "test", "production"]
     log_level: Literal["debug", "info", "warning", "error"]
@@ -130,6 +140,23 @@ class Settings(BaseSettings):
     oidc_issuer: AnyHttpUrl
     oidc_audience: str = Field(min_length=1)
     oidc_jwks_url: AnyHttpUrl
+    ai_gateway_url: AnyHttpUrl | None = None
+    ai_gateway_token: SecretStr | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def validate_ai_gateway(self) -> Settings:
+        if (self.ai_gateway_url is None) != (self.ai_gateway_token is None):
+            raise ValueError("AI_GATEWAY_URL and AI_GATEWAY_TOKEN must be set together")
+        url = self.ai_gateway_url
+        if url is not None and (
+            (url.scheme != "https" and url.host not in ("localhost", "127.0.0.1", "[::1]"))
+            or url.username is not None
+            or url.password is not None
+            or url.query is not None
+            or url.fragment is not None
+        ):
+            raise ValueError("AI_GATEWAY_URL must use HTTPS or local loopback")
+        return self
 
 
 class HealthResponse(BaseModel):
@@ -250,6 +277,7 @@ def create_app(
     identifiers: IdentifierFactory | None = None,
     profile_export_reader: ProfileExportReader | None = None,
     match_event_reader: MatchEventReader | None = None,
+    direction_interpreter: DirectionInterpreter | None = None,
 ) -> FastAPI:
     """Compose concrete adapters and inject ports into application use cases."""
     validated_settings = settings or Settings()
@@ -299,6 +327,16 @@ def create_app(
     search_criteria = ManageSearchCriteria(
         search_repository, match_events, event_clock, event_identifiers
     )
+    if (
+        direction_interpreter is None
+        and validated_settings.ai_gateway_url is not None
+        and validated_settings.ai_gateway_token is not None
+    ):
+        direction_interpreter = AiGatewayDirectionInterpreter(
+            str(validated_settings.ai_gateway_url),
+            validated_settings.ai_gateway_token.get_secret_value(),
+        )
+    suggest_direction = SuggestCareerDirection(direction_interpreter)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -330,6 +368,8 @@ def create_app(
         request.state.correlation_id = correlation_id
         response = await call_next(request)
         response.headers[CORRELATION_HEADER] = correlation_id
+        if request.url.path.startswith("/v1/profile/search-criteria"):
+            response.headers["Cache-Control"] = "no-store"
         LOGGER.info(
             json.dumps(
                 {
@@ -667,7 +707,7 @@ def create_app(
 
     @profile_api.put(
         "/v1/profile/search-criteria",
-        response_model=SearchCriteriaSnapshot,
+        response_model=OwnedSearchCriteriaSnapshot,
         tags=["Active search"],
     )
     def update_search_criteria(
@@ -683,7 +723,7 @@ def create_app(
                 pattern=r"^[A-Za-z0-9._:-]+$",
             ),
         ],
-    ) -> SearchCriteriaSnapshot:
+    ) -> OwnedSearchCriteriaSnapshot:
         owner = _require_scope(account, "profile:write")
         try:
             return search_criteria.update(
@@ -701,8 +741,25 @@ def create_app(
             ) from None
 
     @profile_api.post(
+        "/v1/profile/search-criteria/direction-suggestions",
+        response_model=DirectionSuggestions,
+        tags=["Active search"],
+    )
+    def suggest_career_direction(note: DirectionNote, account: Account) -> DirectionSuggestions:
+        _require_scope(account, "profile:write")
+        try:
+            return suggest_direction.execute(note)
+        except DirectionUnavailable:
+            raise _http_error(
+                503,
+                "DIRECTION_UNAVAILABLE",
+                "Suggestions unavailable",
+                "The career direction can still be saved.",
+            ) from None
+
+    @profile_api.post(
         "/v1/profile/search-criteria/{action}",
-        response_model=SearchCriteriaSnapshot,
+        response_model=OwnedSearchCriteriaSnapshot,
         tags=["Active search"],
     )
     def transition_search_criteria(
@@ -718,7 +775,7 @@ def create_app(
                 pattern=r"^[A-Za-z0-9._:-]+$",
             ),
         ],
-    ) -> SearchCriteriaSnapshot:
+    ) -> OwnedSearchCriteriaSnapshot:
         owner = _require_scope(account, "profile:write")
         try:
             return search_criteria.transition(
@@ -739,10 +796,10 @@ def create_app(
 
     @profile_api.get(
         "/v1/profile/search-criteria",
-        response_model=SearchCriteriaSnapshot,
+        response_model=OwnedSearchCriteriaSnapshot,
         tags=["Active search"],
     )
-    def get_current_search_criteria(account: Account) -> SearchCriteriaSnapshot:
+    def get_current_search_criteria(account: Account) -> OwnedSearchCriteriaSnapshot:
         owner = _require_scope(account, "profile:read")
         try:
             return search_criteria.current(owner)
@@ -751,13 +808,13 @@ def create_app(
 
     @profile_api.get(
         "/v1/profile/search-criteria/versions/{versionId}",
-        response_model=SearchCriteriaSnapshot,
+        response_model=OwnedSearchCriteriaSnapshot,
         tags=["Active search"],
     )
     def get_search_criteria_version(
         version_id: Annotated[UUID, Path(alias="versionId")],
         account: Account,
-    ) -> SearchCriteriaSnapshot:
+    ) -> OwnedSearchCriteriaSnapshot:
         owner = _require_scope(account, "profile:read")
         try:
             return search_criteria.get(owner, version_id)

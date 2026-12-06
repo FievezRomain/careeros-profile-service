@@ -4,10 +4,15 @@ from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import create_engine, text
 
 from careeros_profile.adapters.http import Settings, create_app
+from careeros_profile.application.career_direction import (
+    DirectionNote,
+    DirectionSuggestion,
+    DirectionSuggestions,
+)
 from careeros_profile.application.ports.authentication import AccountContext
 from careeros_profile.application.ports.profile import ProfileItemSlice, ProfileOwner
 from careeros_profile.application.use_cases.profile_items import (
@@ -17,6 +22,8 @@ from careeros_profile.application.use_cases.profile_items import (
 from careeros_profile.application.use_cases.search import (
     MatchRelevantChangeEvent,
     MatchRelevantEvents,
+    OwnedSearchCriteriaSnapshot,
+    SearchCriteriaSnapshot,
     requests_rematch,
 )
 from careeros_profile.domain.education import Education, EducationDraft
@@ -352,6 +359,72 @@ def test_hybrid_cadence_is_owned_versioned_and_stays_out_of_public_search(tmp_pa
     assert response.json()["criteria"]["hybridCadence"] == cadence
     assert "hybridCadence" not in response.json()["searchSignature"]
     assert invalid.status_code == 422
+
+
+class DirectionFixture:
+    def suggest(self, note: DirectionNote) -> DirectionSuggestions:
+        return DirectionSuggestions(
+            suggestions=(
+                DirectionSuggestion(kind="objective", excerpt="Move into renewable energy"),
+                DirectionSuggestion(kind="responsibility", excerpt="Led incident response"),
+                DirectionSuggestion(kind="achievement", excerpt="Won a national award"),
+            )
+        )
+
+
+def test_career_direction_requires_explicit_confirmation_and_stays_private(tmp_path: Path) -> None:
+    database_url = f"sqlite+pysqlite:///{tmp_path / 'direction.db'}"
+    application = create_app(
+        service_settings(database_url),
+        token_verifier=StaticTokenVerifier(),
+        direction_interpreter=DirectionFixture(),
+    )
+    path = "/v1/profile/search-criteria"
+    note = "Move into renewable energy. Led incident response."
+    direction: dict[str, object] = {"text": note}
+    objective = {"kind": "objective", "excerpt": "Move into renewable energy"}
+    responsibility = {"kind": "responsibility", "excerpt": "Led incident response"}
+    confirmed = {**responsibility, "label": "Incident response leadership"}
+    with TestClient(application) as client:
+        suggestions = client.post(
+            f"{path}/direction-suggestions", json=direction, headers=search_headers()
+        )
+        assert suggestions.status_code == 200
+        assert suggestions.json()["suggestions"] == [objective, responsibility]
+        assert client.get(path, headers=search_headers()).status_code == 404
+
+        rejected = client.put(
+            path,
+            json=search_payload(
+                careerDirection={
+                    **direction,
+                    "confirmedEvidence": [{**objective, "label": "Renewables"}],
+                }
+            ),
+            headers=search_headers(),
+        )
+        assert rejected.status_code == 422
+        saved = client.put(
+            path,
+            json=search_payload(careerDirection={**direction, "confirmedEvidence": [confirmed]}),
+            headers=search_headers(),
+        )
+        assert saved.status_code == 200
+        assert saved.json()["criteria"]["careerDirection"]["confirmedEvidence"] == [confirmed]
+        assert "careerDirection" not in saved.json()["searchSignature"]
+
+        current = client.get(path, headers=search_headers())
+        assert current.json() == saved.json()
+        assert client.get(path, headers=search_headers("other")).status_code == 404
+        restricted = OwnedSearchCriteriaSnapshot.model_validate(current.json())
+        service_snapshot = TypeAdapter(SearchCriteriaSnapshot).dump_python(
+            restricted, by_alias=True
+        )
+        assert "careerDirection" not in service_snapshot["criteria"]
+        cleared = client.put(
+            path, json=search_payload(), headers=search_headers(key="synthetic-direction-0002")
+        )
+        assert "careerDirection" not in cleared.json()["criteria"]
 
 
 def test_active_search_is_versioned_owned_idempotent_and_minimal(tmp_path: Path) -> None:

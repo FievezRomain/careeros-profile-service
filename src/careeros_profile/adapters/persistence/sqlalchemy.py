@@ -36,7 +36,7 @@ from careeros_profile.application.use_cases.profile_export import (
 )
 from careeros_profile.application.use_cases.search import (
     MatchRelevantChangeEvent,
-    SearchCriteriaSnapshot,
+    OwnedSearchCriteriaSnapshot,
     SearchCriteriaWriteResult,
 )
 from careeros_profile.domain.education import Education, EducationDraft
@@ -438,8 +438,8 @@ def _snapshot(row: ProfileSnapshotRow) -> ProfileSnapshot:
     )
 
 
-def _search_criteria(row: SearchCriteriaRow) -> SearchCriteriaSnapshot:
-    return SearchCriteriaSnapshot.model_validate(row.snapshot_payload)
+def _search_criteria(row: SearchCriteriaRow) -> OwnedSearchCriteriaSnapshot:
+    return OwnedSearchCriteriaSnapshot.model_validate(row.snapshot_payload)
 
 
 def _owned_fact_row(
@@ -899,7 +899,7 @@ class SqlAlchemySearchCriteriaRepository:
     def write(
         self,
         owner: ProfileOwner,
-        snapshot: SearchCriteriaSnapshot,
+        snapshot: OwnedSearchCriteriaSnapshot,
         event: MatchRelevantChangeEvent,
         *,
         idempotency_key: str,
@@ -916,7 +916,7 @@ class SqlAlchemySearchCriteriaRepository:
     def _write(
         self,
         owner: ProfileOwner,
-        snapshot: SearchCriteriaSnapshot,
+        snapshot: OwnedSearchCriteriaSnapshot,
         event: MatchRelevantChangeEvent,
         idempotency_key: str,
         request_fingerprint: str,
@@ -971,14 +971,14 @@ class SqlAlchemySearchCriteriaRepository:
             return SearchCriteriaWriteResult(outcome="conflict")
         return SearchCriteriaWriteResult(outcome="replayed", snapshot=_search_criteria(row))
 
-    def current(self, owner: ProfileOwner) -> SearchCriteriaSnapshot | None:
+    def current(self, owner: ProfileOwner) -> OwnedSearchCriteriaSnapshot | None:
         with self._sessions() as session:
             row = session.scalar(
                 _owned_search_criteria(owner).order_by(SearchCriteriaRow.version.desc()).limit(1)
             )
             return _search_criteria(row) if row is not None else None
 
-    def get(self, owner: ProfileOwner, version_id: UUID) -> SearchCriteriaSnapshot | None:
+    def get(self, owner: ProfileOwner, version_id: UUID) -> OwnedSearchCriteriaSnapshot | None:
         with self._sessions() as session:
             row = session.scalar(
                 _owned_search_criteria(owner).where(SearchCriteriaRow.version_id == str(version_id))
