@@ -7,6 +7,11 @@ Professional profiles, verified experience, skills, preferences and consented pe
 Active searches can carry an empty `targetRoles` list. Supplied roles are
 discovery and ordering hints preserved in each immutable criteria version.
 
+Hybrid searches may specify a minimum number of weekly remote days or a maximum
+number of monthly on-site days, with preferred or required strength. The setting
+is retained in each owned criteria version. The retrieval signature stays focused
+on the existing provider-neutral work mode.
+
 ## Data ownership
 
 The canonical professional profile and provenance of user-supplied facts.

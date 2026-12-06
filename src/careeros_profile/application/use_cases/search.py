@@ -63,6 +63,18 @@ def _clean(values: tuple[str, ...]) -> tuple[str, ...]:
     return cleaned
 
 
+class HybridCadence(SearchModel):
+    unit: Literal["remote_days_per_week", "onsite_days_per_month"]
+    days: int = Field(strict=True, ge=0, le=31)
+    strength: Literal["preferred", "required"]
+
+    @model_validator(mode="after")
+    def limit_weekly_days(self) -> HybridCadence:
+        if self.unit == "remote_days_per_week" and self.days > 7:
+            raise ValueError("weekly remote cadence cannot exceed seven days")
+        return self
+
+
 class SearchCriteria(SearchModel):
     target_roles: tuple[str, ...] = Field(max_length=20)
     locations: tuple[str, ...] = Field(min_length=1, max_length=20)
@@ -70,6 +82,15 @@ class SearchCriteria(SearchModel):
     contract_types: tuple[str, ...] = Field(min_length=1, max_length=10)
     exclusions: tuple[str, ...] = Field(default=(), max_length=30)
     minimum_score: int = Field(ge=0, le=100)
+    hybrid_cadence: HybridCadence | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def cadence_requires_hybrid(self) -> SearchCriteria:
+        if self.hybrid_cadence is not None and self.remote_policy != "hybrid":
+            raise ValueError("hybridCadence requires the hybrid work preference")
+        return self
 
     @field_validator("target_roles", "locations", "contract_types", "exclusions")
     @classmethod
