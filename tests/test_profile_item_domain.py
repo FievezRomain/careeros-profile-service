@@ -333,6 +333,27 @@ def test_active_search_without_role_hints(tmp_path: Path) -> None:
     assert response.json()["searchSignature"]["targetRoles"] == []
 
 
+def test_hybrid_cadence_is_owned_versioned_and_stays_out_of_public_search(tmp_path: Path) -> None:
+    database_url = f"sqlite+pysqlite:///{tmp_path / 'hybrid-cadence.db'}"
+    application = create_app(service_settings(database_url), token_verifier=StaticTokenVerifier())
+    cadence = {"unit": "onsite_days_per_month", "days": 6, "strength": "required"}
+    with TestClient(application) as client:
+        response = client.put(
+            "/v1/profile/search-criteria",
+            json=search_payload(hybridCadence=cadence),
+            headers=search_headers(),
+        )
+        invalid = client.put(
+            "/v1/profile/search-criteria",
+            json=search_payload(remotePolicy="onsite", hybridCadence=cadence),
+            headers=search_headers(key="synthetic-search-cadence-002"),
+        )
+    assert response.status_code == 200
+    assert response.json()["criteria"]["hybridCadence"] == cadence
+    assert "hybridCadence" not in response.json()["searchSignature"]
+    assert invalid.status_code == 422
+
+
 def test_active_search_is_versioned_owned_idempotent_and_minimal(tmp_path: Path) -> None:
     database_url = f"sqlite+pysqlite:///{tmp_path / 'active-search.db'}"
     application = create_app(service_settings(database_url), token_verifier=StaticTokenVerifier())
