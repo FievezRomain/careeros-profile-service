@@ -71,6 +71,11 @@ from careeros_profile.application.ports.profile import (
     SearchCriteriaRepository,
     SkillRepository,
 )
+from careeros_profile.application.use_cases.discovery_roles import (
+    DiscoveryRoleInterpreter,
+    RoleSuggestions,
+    SuggestDiscoveryRoles,
+)
 from careeros_profile.application.use_cases.match_event_feed import (
     MatchEventPage,
     MatchEventReader,
@@ -278,6 +283,7 @@ def create_app(
     profile_export_reader: ProfileExportReader | None = None,
     match_event_reader: MatchEventReader | None = None,
     direction_interpreter: DirectionInterpreter | None = None,
+    role_interpreter: DiscoveryRoleInterpreter | None = None,
 ) -> FastAPI:
     """Compose concrete adapters and inject ports into application use cases."""
     validated_settings = settings or Settings()
@@ -328,15 +334,17 @@ def create_app(
         search_repository, match_events, event_clock, event_identifiers
     )
     if (
-        direction_interpreter is None
-        and validated_settings.ai_gateway_url is not None
+        validated_settings.ai_gateway_url is not None
         and validated_settings.ai_gateway_token is not None
     ):
-        direction_interpreter = AiGatewayDirectionInterpreter(
+        gateway = AiGatewayDirectionInterpreter(
             str(validated_settings.ai_gateway_url),
             validated_settings.ai_gateway_token.get_secret_value(),
         )
+        direction_interpreter = direction_interpreter or gateway
+        role_interpreter = role_interpreter or gateway
     suggest_direction = SuggestCareerDirection(direction_interpreter)
+    suggest_roles = SuggestDiscoveryRoles(reader, search_repository, role_interpreter)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -755,6 +763,23 @@ def create_app(
                 "DIRECTION_UNAVAILABLE",
                 "Suggestions unavailable",
                 "The career direction can still be saved.",
+            ) from None
+
+    @profile_api.post(
+        "/v1/profile/search-criteria/role-suggestions",
+        response_model=RoleSuggestions,
+        tags=["Active search"],
+    )
+    def suggest_discovery_roles(account: Account) -> RoleSuggestions:
+        owner = _require_scope(account, "profile:write")
+        try:
+            return suggest_roles.execute(owner)
+        except DirectionUnavailable:
+            raise _http_error(
+                503,
+                "ROLE_SUGGESTIONS_UNAVAILABLE",
+                "Suggestions unavailable",
+                "Role hints can still be saved manually.",
             ) from None
 
     @profile_api.post(
