@@ -468,7 +468,7 @@ def test_role_suggestions_use_confirmed_owned_evidence(tmp_path: Path) -> None:
                 client.post(
                     "/v1/profile/items",
                     json=skill,
-                    headers=search_headers(key=f"role-suggestion-skill-{index:04d}"),
+                    headers=search_headers(correlation_id=f"role-suggestion-skill-{index:04d}"),
                 ).status_code
                 == 201
             )
