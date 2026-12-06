@@ -8,7 +8,7 @@ from pydantic import Field
 
 from careeros_profile.application.ports.profile import ProfileOwner
 from careeros_profile.application.use_cases.search import (
-    SearchCriteria,
+    OwnedSearchCriteria,
     SearchModel,
     SearchSchedule,
 )
@@ -20,7 +20,7 @@ class ExportedSearchCriteria(SearchModel):
     criteria_version_id: UUID
     version: int = Field(ge=1)
     state: Literal["active", "paused"]
-    criteria: SearchCriteria
+    criteria: OwnedSearchCriteria
     schedule: SearchSchedule
     created_at: datetime
 

@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from careeros_profile.application.career_direction import CareerDirection
 from careeros_profile.application.ports.profile import (
     Clock,
     IdentifierFactory,
@@ -98,7 +99,13 @@ class SearchCriteria(SearchModel):
         return _clean(values)
 
 
-class SearchCriteriaDraft(SearchCriteria):
+class OwnedSearchCriteria(SearchCriteria):
+    career_direction: CareerDirection | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
+class SearchCriteriaDraft(OwnedSearchCriteria):
     schedule: SearchSchedule = Field(default_factory=SearchSchedule)
 
 
@@ -121,9 +128,13 @@ class SearchCriteriaSnapshot(SearchModel):
     created_at: datetime
 
 
+class OwnedSearchCriteriaSnapshot(SearchCriteriaSnapshot):
+    criteria: OwnedSearchCriteria
+
+
 class SearchCriteriaWriteResult(SearchModel):
     outcome: Literal["created", "replayed", "conflict"]
-    snapshot: SearchCriteriaSnapshot | None = None
+    snapshot: OwnedSearchCriteriaSnapshot | None = None
 
 
 class MatchRelevantChangeEvent(SearchModel):
@@ -225,11 +236,11 @@ class ManageSearchCriteria:
         *,
         idempotency_key: str,
         correlation_id: str,
-    ) -> SearchCriteriaSnapshot:
+    ) -> OwnedSearchCriteriaSnapshot:
         current = self._repository.current(owner)
         return self._write(
             owner,
-            criteria=SearchCriteria.model_validate(
+            criteria=OwnedSearchCriteria.model_validate(
                 draft.model_dump(exclude={"schedule"}, by_alias=False)
             ),
             schedule=draft.schedule,
@@ -246,7 +257,7 @@ class ManageSearchCriteria:
         *,
         idempotency_key: str,
         correlation_id: str,
-    ) -> SearchCriteriaSnapshot:
+    ) -> OwnedSearchCriteriaSnapshot:
         current = self.current(owner)
         return self._write(
             owner,
@@ -258,13 +269,13 @@ class ManageSearchCriteria:
             correlation_id=correlation_id,
         )
 
-    def current(self, owner: ProfileOwner) -> SearchCriteriaSnapshot:
+    def current(self, owner: ProfileOwner) -> OwnedSearchCriteriaSnapshot:
         snapshot = self._repository.current(owner)
         if snapshot is None:
             raise SearchCriteriaNotFound
         return snapshot
 
-    def get(self, owner: ProfileOwner, version_id: UUID) -> SearchCriteriaSnapshot:
+    def get(self, owner: ProfileOwner, version_id: UUID) -> OwnedSearchCriteriaSnapshot:
         snapshot = self._repository.get(owner, version_id)
         if snapshot is None:
             raise SearchCriteriaNotFound
@@ -274,14 +285,14 @@ class ManageSearchCriteria:
         self,
         owner: ProfileOwner,
         *,
-        criteria: SearchCriteria,
+        criteria: OwnedSearchCriteria,
         schedule: SearchSchedule,
         state: Literal["active", "paused"],
         version: int,
         idempotency_key: str,
         correlation_id: str,
-    ) -> SearchCriteriaSnapshot:
-        snapshot = SearchCriteriaSnapshot(
+    ) -> OwnedSearchCriteriaSnapshot:
+        snapshot = OwnedSearchCriteriaSnapshot(
             criteria_version_id=self._identifiers.new(),
             version=version,
             state=state,

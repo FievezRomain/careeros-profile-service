@@ -17,7 +17,7 @@ from careeros_profile.domain.snapshot import ProfileSnapshot
 if TYPE_CHECKING:
     from careeros_profile.application.use_cases.search import (
         MatchRelevantChangeEvent,
-        SearchCriteriaSnapshot,
+        OwnedSearchCriteriaSnapshot,
         SearchCriteriaWriteResult,
     )
 
@@ -198,13 +198,13 @@ class SearchCriteriaRepository(Protocol):
     def write(
         self,
         owner: ProfileOwner,
-        snapshot: SearchCriteriaSnapshot,
+        snapshot: OwnedSearchCriteriaSnapshot,
         event: MatchRelevantChangeEvent,
         *,
         idempotency_key: str,
         request_fingerprint: str,
     ) -> SearchCriteriaWriteResult: ...
 
-    def current(self, owner: ProfileOwner) -> SearchCriteriaSnapshot | None: ...
+    def current(self, owner: ProfileOwner) -> OwnedSearchCriteriaSnapshot | None: ...
 
-    def get(self, owner: ProfileOwner, version_id: UUID) -> SearchCriteriaSnapshot | None: ...
+    def get(self, owner: ProfileOwner, version_id: UUID) -> OwnedSearchCriteriaSnapshot | None: ...
