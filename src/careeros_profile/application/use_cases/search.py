@@ -64,7 +64,7 @@ def _clean(values: tuple[str, ...]) -> tuple[str, ...]:
 
 
 class SearchCriteria(SearchModel):
-    target_roles: tuple[str, ...] = Field(min_length=1, max_length=20)
+    target_roles: tuple[str, ...] = Field(max_length=20)
     locations: tuple[str, ...] = Field(min_length=1, max_length=20)
     remote_policy: Literal["remote", "hybrid", "onsite", "any"]
     contract_types: tuple[str, ...] = Field(min_length=1, max_length=10)
