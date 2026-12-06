@@ -13,6 +13,7 @@ from careeros_profile.application.career_direction import (
     DirectionSuggestions,
     DirectionUnavailable,
 )
+from careeros_profile.application.use_cases.discovery_roles import RoleFamily, RoleSuggestions
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -29,15 +30,59 @@ class _DirectionResult(BaseModel):
     output: DirectionSuggestions
 
 
+class _SuggestedRole(BaseModel):
+    title: RoleFamily
+    source: int
+
+
+class _RoleOutput(BaseModel):
+    roles: tuple[_SuggestedRole, ...]
+
+
+class _RoleResult(BaseModel):
+    capabilityId: Literal["suggest-discovery-roles"]
+    capabilityVersion: Literal["1.0"]
+    outputSchemaVersion: Literal["1.0"]
+    output: _RoleOutput
+
+
 class AiGatewayDirectionInterpreter:
     def __init__(self, base_url: str, token: str) -> None:
-        self._url = base_url.rstrip("/") + "/v1/capabilities/interpret-career-direction/invocations"
+        self._url = base_url.rstrip("/") + "/v1/capabilities"
         self._token = token
         self._opener = build_opener(_NoRedirect())
 
     def suggest(self, note: DirectionNote) -> DirectionSuggestions:
+        try:
+            data = self._invoke("interpret-career-direction", note.model_dump())
+            return _DirectionResult.model_validate_json(data).output
+        except ValidationError:
+            raise DirectionUnavailable from None
+
+    def suggest_roles(
+        self, evidence: tuple[str, ...], preferences: tuple[str, ...]
+    ) -> RoleSuggestions:
+        try:
+            data = self._invoke(
+                "suggest-discovery-roles", {"evidence": evidence, "preferences": preferences}
+            )
+            result = _RoleResult.model_validate_json(data)
+            source_count = len(evidence) + len(preferences)
+            return RoleSuggestions(
+                roles=tuple(
+                    dict.fromkeys(
+                        item.title
+                        for item in result.output.roles
+                        if 0 <= item.source < source_count
+                    )
+                )
+            )
+        except ValidationError:
+            raise DirectionUnavailable from None
+
+    def _invoke(self, capability: str, payload: dict[str, object]) -> bytes:
         request = Request(  # nosec B310: settings enforce HTTPS or local loopback
-            self._url,
+            f"{self._url}/{capability}/invocations",
             method="POST",
             headers={
                 "Authorization": f"Bearer {self._token}",
@@ -48,7 +93,7 @@ class AiGatewayDirectionInterpreter:
                 {
                     "capabilityVersion": "1.0",
                     "inputSchemaVersion": "1.0",
-                    "input": note.model_dump(),
+                    "input": payload,
                 }
             ).encode(),
         )
@@ -57,6 +102,6 @@ class AiGatewayDirectionInterpreter:
                 body: bytes = response.read(64_001)
             if len(body) > 64_000:
                 raise DirectionUnavailable
-            return _DirectionResult.model_validate_json(body).output
-        except (OSError, HTTPException, ValidationError):
+            return body
+        except (OSError, HTTPException):
             raise DirectionUnavailable from None

@@ -17,6 +17,7 @@ from careeros_profile.application.ports.profile import (
     ProfileOwner,
     SearchCriteriaRepository,
 )
+from careeros_profile.application.use_cases.discovery_roles import RoleFamily
 
 
 def _to_camel(value: str) -> str:
@@ -78,6 +79,9 @@ class HybridCadence(SearchModel):
 
 class SearchCriteria(SearchModel):
     target_roles: tuple[str, ...] = Field(max_length=20)
+    direction_role_families: tuple[RoleFamily, ...] = Field(
+        default=(), max_length=10, exclude_if=lambda value: not value
+    )
     locations: tuple[str, ...] = Field(min_length=1, max_length=20)
     remote_policy: Literal["remote", "hybrid", "onsite", "any"]
     contract_types: tuple[str, ...] = Field(min_length=1, max_length=10)
@@ -166,8 +170,11 @@ def provider_signature(criteria: SearchCriteria) -> SearchSignature:
     def normalized(values: tuple[str, ...]) -> tuple[str, ...]:
         return tuple(sorted({value.casefold() for value in values}))
 
+    role_families = normalized(criteria.direction_role_families)
+    manual = normalized(criteria.target_roles)
+    bounded_roles = tuple(dict.fromkeys((*role_families, *manual)))[:20]
     dimensions = {
-        "target_roles": normalized(criteria.target_roles),
+        "target_roles": tuple(sorted(bounded_roles)),
         "locations": normalized(criteria.locations),
         "remote_policy": criteria.remote_policy,
         "contract_types": normalized(criteria.contract_types),

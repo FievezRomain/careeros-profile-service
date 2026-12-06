@@ -15,6 +15,7 @@ from careeros_profile.application.career_direction import (
 )
 from careeros_profile.application.ports.authentication import AccountContext
 from careeros_profile.application.ports.profile import ProfileItemSlice, ProfileOwner
+from careeros_profile.application.use_cases.discovery_roles import RoleSuggestions
 from careeros_profile.application.use_cases.profile_items import (
     InvalidCursor,
     ManageProfileItems,
@@ -425,6 +426,77 @@ def test_career_direction_requires_explicit_confirmation_and_stays_private(tmp_p
             path, json=search_payload(), headers=search_headers(key="synthetic-direction-0002")
         )
         assert "careerDirection" not in cleared.json()["criteria"]
+
+
+class DiscoveryRoleFixture:
+    def __init__(self) -> None:
+        self.calls: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
+
+    def suggest_roles(
+        self, evidence: tuple[str, ...], preferences: tuple[str, ...]
+    ) -> RoleSuggestions:
+        self.calls.append((evidence, preferences))
+        return RoleSuggestions(roles=("Renewable Energy Analyst",))
+
+
+def test_role_suggestions_use_confirmed_owned_evidence(tmp_path: Path) -> None:
+    database_url = f"sqlite+pysqlite:///{tmp_path / 'role-suggestions.db'}"
+    interpreter = DiscoveryRoleFixture()
+    application = create_app(
+        service_settings(database_url),
+        token_verifier=StaticTokenVerifier(),
+        role_interpreter=interpreter,
+    )
+    path = "/v1/profile/search-criteria"
+    preference = {
+        "kind": "objective",
+        "excerpt": "Explore energy",
+        "label": "Explore renewable energy",
+    }
+    with TestClient(application) as client:
+        for index, skill in enumerate(
+            (
+                {"kind": "skill", "name": "Business analysis"},
+                {
+                    "kind": "skill",
+                    "name": "Unverified marker",
+                    "provenance": {"origin": "resumeImport", "sourceId": "synthetic-import"},
+                },
+            )
+        ):
+            assert (
+                client.post(
+                    "/v1/profile/items",
+                    json=skill,
+                    headers=search_headers(key=f"role-suggestion-skill-{index:04d}"),
+                ).status_code
+                == 201
+            )
+        direction = {"text": "Explore energy. Private note.", "preferences": [preference]}
+        initial = client.put(
+            path,
+            json=search_payload(targetRoles=[], careerDirection=direction),
+            headers=search_headers(),
+        )
+        assert initial.json()["searchSignature"]["targetRoles"] == []
+        suggestions = client.post(f"{path}/role-suggestions", headers=search_headers())
+        assert suggestions.json() == {"roles": ["Renewable Energy Analyst"]}
+        assert client.get(path, headers=search_headers()).json() == initial.json()
+        assert client.post(f"{path}/role-suggestions", headers=search_headers("other")).json() == {
+            "roles": [],
+        }
+        assert interpreter.calls == [(("Skill: Business analysis",), ("Explore renewable energy",))]
+        saved = client.put(
+            path,
+            json=search_payload(
+                targetRoles=[],
+                careerDirection=direction,
+                directionRoleFamilies=suggestions.json()["roles"],
+            ),
+            headers=search_headers(key="synthetic-role-families-002"),
+        )
+        assert saved.json()["searchSignature"]["targetRoles"] == ["renewable energy analyst"]
+        assert "Private note" not in str(saved.json()["searchSignature"])
 
 
 def test_active_search_is_versioned_owned_idempotent_and_minimal(tmp_path: Path) -> None:

@@ -223,6 +223,7 @@ def test_openapi_documents_operational_and_versioned_profile_endpoints() -> None
         "/v1/profile/snapshots/{snapshotId}",
         "/v1/profile/search-criteria",
         "/v1/profile/search-criteria/direction-suggestions",
+        "/v1/profile/search-criteria/role-suggestions",
         "/v1/profile/search-criteria/{action}",
         "/v1/profile/search-criteria/versions/{versionId}",
     }
