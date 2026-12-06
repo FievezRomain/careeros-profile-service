@@ -320,6 +320,19 @@ def service_settings(database_url: str) -> Settings:
     )
 
 
+def test_active_search_without_role_hints(tmp_path: Path) -> None:
+    database_url = f"sqlite+pysqlite:///{tmp_path / 'empty-role-hints.db'}"
+    application = create_app(service_settings(database_url), token_verifier=StaticTokenVerifier())
+    with TestClient(application) as client:
+        response = client.put(
+            "/v1/profile/search-criteria",
+            json=search_payload(targetRoles=[]),
+            headers=search_headers(),
+        )
+    assert response.status_code == 200
+    assert response.json()["searchSignature"]["targetRoles"] == []
+
+
 def test_active_search_is_versioned_owned_idempotent_and_minimal(tmp_path: Path) -> None:
     database_url = f"sqlite+pysqlite:///{tmp_path / 'active-search.db'}"
     application = create_app(service_settings(database_url), token_verifier=StaticTokenVerifier())

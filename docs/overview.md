@@ -4,6 +4,9 @@
 
 Professional profiles, verified experience, skills, preferences and consented personal settings.
 
+Active searches can carry an empty `targetRoles` list. Supplied roles are
+discovery and ordering hints preserved in each immutable criteria version.
+
 ## Data ownership
 
 The canonical professional profile and provenance of user-supplied facts.
